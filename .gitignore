@@ -1,0 +1,11 @@
+node_modules/
+dist/
+test/shots/
+desktop/node_modules/
+desktop/release/
+desktop/app/web/
+extension/web/
+android/build/
+android/assets/
+android/keystore/
+*.jks

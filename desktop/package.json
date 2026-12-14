@@ -1,0 +1,39 @@
+{
+  "name": "paper-desktop",
+  "productName": "Paper",
+  "version": "1.0.0",
+  "description": "Paper: similarity check, AI-style signal and writing editor for research papers",
+  "author": "Paper",
+  "main": "app/main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "dist:win": "electron-builder --win zip --x64"
+  },
+  "build": {
+    "appId": "app.paper.desktop",
+    "productName": "Paper",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "app/**/*",
+      "package.json"
+    ],
+    "asar": true,
+    "win": {
+      "target": [
+        "zip"
+      ],
+      "icon": "build/icon.ico",
+      "signAndEditExecutable": false
+    },
+    "afterPack": "./build/after-pack.mjs"
+  },
+  "devDependencies": {
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
+    "resedit": "^3.1.1"
+  }
+}

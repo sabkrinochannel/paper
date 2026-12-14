@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#16233a">
+<title>Paper: similarity, AI signal and writing check</title>
+<link rel="icon" href="icons/icon-128.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="#" id="homeLink" aria-label="Paper home">
+    <svg viewBox="0 0 32 32" width="28" height="28" aria-hidden="true"><path d="M7 3h13l6 6v20H7z" fill="#f6f1e7"/><path d="M20 3v6h6" fill="#cfc4ad"/><path d="M11 14h11M11 18h11M11 22h7" stroke="#16233a" stroke-width="1.8" stroke-linecap="round"/></svg>
+    <span>Paper</span>
+  </a>
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-view="check" role="tab">Check</button>
+    <button class="tab" data-view="library" role="tab">Library <span class="count" id="libCount">0</span></button>
+    <button class="tab" data-view="about" role="tab">About</button>
+  </nav>
+  <div class="actions">
+    <button class="btn ghost" id="newBtn" title="Start a new check">New</button>
+    <button class="btn ghost" id="exportBtn" title="Print or save the report as PDF" disabled>Export report</button>
+  </div>
+</header>
+
+<main>
+  <!-- ============ SUBMIT ============ -->
+  <section id="view-submit" class="view">
+    <div class="submit-card">
+      <h1>Check a paper</h1>
+      <p class="lead">Get a similarity report with fix suggestions, an explainable AI-style signal and tracked writing edits. Everything runs on this device unless you turn on online search.</p>
+      <label class="field"><span>Title</span><input id="docTitle" placeholder="e.g. Carbapenem resistance in ICU isolates"></label>
+      <div class="dropzone" id="dropzone">
+        <textarea id="docText" placeholder="Paste your text here, or drop a .docx, .pdf, .txt or .md file"></textarea>
+        <div class="drop-hint">Drop file here · <label class="link">browse<input type="file" id="fileInput" accept=".txt,.md,.docx,.pdf" hidden></label></div>
+      </div>
+      <div class="options">
+        <label class="check"><input type="checkbox" id="optLibrary" checked> Compare with my library <small id="libHint"></small></label>
+        <label class="check"><input type="checkbox" id="optOnline"> Search online (OpenAlex scholarly index + Wikipedia) <small>Sends about 8 short phrases, never the full text.</small></label>
+        <label class="check"><input type="checkbox" id="optSaveToLib"> Add this paper to my library after the check <small>Lets future checks catch self-plagiarism and duplicates.</small></label>
+      </div>
+      <div class="submit-row">
+        <span class="wordcount" id="wordCount">0 words</span>
+        <button class="btn primary" id="runBtn" disabled>Run check</button>
+      </div>
+      <p class="fine">Paper is an integrity aid. Similarity is not the same as plagiarism, and the AI-style signal is an indicator, not proof. A person should always review the report.</p>
+    </div>
+  </section>
+
+  <!-- ============ REPORT ============ -->
+  <section id="view-report" class="view hidden">
+    <div class="report">
+      <div class="doc-pane">
+        <div class="doc-head">
+          <div>
+            <h2 id="reportTitle">Untitled</h2>
+            <div class="meta" id="reportMeta"></div>
+          </div>
+          <div class="layer-switch" role="radiogroup" aria-label="Highlight layer">
+            <button data-layer="similarity" class="active">Similarity</button>
+            <button data-layer="ai">AI signal</button>
+            <button data-layer="edits">Edits</button>
+          </div>
+        </div>
+        <article id="docView" class="doc" tabindex="0"></article>
+      </div>
+
+      <aside class="side">
+        <div class="side-tabs" role="tablist">
+          <button data-panel="similarity" class="active">Similarity</button>
+          <button data-panel="ai">AI signal</button>
+          <button data-panel="edits">Writing <span class="count" id="editCount">0</span></button>
+        </div>
+
+        <div class="panel" id="panel-similarity">
+          <div class="score-card">
+            <div class="ring" id="simRing"><span id="simScore">0%</span></div>
+            <div>
+              <div class="score-label">Similarity index</div>
+              <div class="score-sub" id="simSub"></div>
+            </div>
+          </div>
+          <details class="filters">
+            <summary>Filters and exclusions</summary>
+            <label class="check"><input type="checkbox" id="fQuotes" checked> Exclude quoted text</label>
+            <label class="check"><input type="checkbox" id="fRefs" checked> Exclude reference list</label>
+            <label class="field inline"><span>Exclude matches under</span><input type="number" id="fMin" min="3" max="50" value="8"> words</label>
+          </details>
+          <div id="onlineStatus" class="note hidden"></div>
+          <h3>Match overview</h3>
+          <ol class="sources" id="sourceList"></ol>
+          <div id="matchDetail"></div>
+        </div>
+
+        <div class="panel hidden" id="panel-ai">
+          <div class="score-card">
+            <div class="ring ai" id="aiRing"><span id="aiScore">–</span></div>
+            <div>
+              <div class="score-label">AI-style signal</div>
+              <div class="score-sub" id="aiSub"></div>
+            </div>
+          </div>
+          <p class="note warn" id="aiCaveat"></p>
+          <h3>What the signal is based on</h3>
+          <dl class="features" id="aiFeatures"></dl>
+          <h3>Sentences with signals</h3>
+          <ol class="flags" id="aiFlags"></ol>
+        </div>
+
+        <div class="panel hidden" id="panel-edits">
+          <div class="stats" id="readStats"></div>
+          <div class="chips" id="editFilters"></div>
+          <div class="edit-actions">
+            <button class="btn small" id="acceptSafe">Accept all word fixes</button>
+            <button class="btn small ghost" id="downloadText">Download revised text</button>
+            <button class="btn small ghost" id="undoBtn" disabled>Undo</button>
+          </div>
+          <p class="fine">Suggestions never change citations, numbers, quotes or the reference list. Flag-only items need your own rewrite.</p>
+          <ol class="suggestions" id="suggestionList"></ol>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- ============ LIBRARY ============ -->
+  <section id="view-library" class="view hidden">
+    <div class="lib">
+      <div class="lib-head">
+        <div>
+          <h1>My library</h1>
+          <p class="lead">Private reference documents Paper compares against: your earlier papers, drafts by co-authors, PDFs of key sources. Stored only on this device.</p>
+        </div>
+        <div class="lib-buttons">
+          <label class="btn primary">Add files<input type="file" id="libFiles" multiple accept=".txt,.md,.docx,.pdf" hidden></label>
+          <button class="btn ghost" id="libPasteBtn">Paste text</button>
+          <button class="btn ghost" id="libExport">Export</button>
+          <label class="btn ghost">Import<input type="file" id="libImport" accept=".json" hidden></label>
+        </div>
+      </div>
+      <form id="libPasteForm" class="lib-paste hidden">
+        <input id="lpTitle" placeholder="Title" required>
+        <input id="lpAuthors" placeholder="Authors, comma separated">
+        <input id="lpYear" placeholder="Year" inputmode="numeric">
+        <input id="lpDoi" placeholder="DOI or URL">
+        <textarea id="lpText" placeholder="Full text" required></textarea>
+        <button class="btn primary" type="submit">Save to library</button>
+      </form>
+      <ul class="lib-list" id="libList"></ul>
+    </div>
+  </section>
+
+  <!-- ============ ABOUT ============ -->
+  <section id="view-about" class="view hidden">
+    <div class="about">
+      <h1>About Paper</h1>
+      <p>Paper checks research writing in three ways.</p>
+      <h3>1. Similarity report</h3>
+      <p>Your text is split into overlapping 5-word fingerprints and compared with every source (MOSS-style winnowing). Matching runs are extended word by word, tolerating up to two changed words. Each matched word counts once, for the best source. The similarity index is matched words divided by counted words. Quotes, the reference list and matches under the minimum length can be excluded.</p>
+      <p>Sources: your private library, and, if you turn it on, OpenAlex (titles and abstracts of over 250 million scholarly works) and Wikipedia. Paper does not hold a private archive of other people's submissions, and full-text publisher content is not searched.</p>
+      <h3>2. AI-style signal</h3>
+      <p>A transparent stylometric indicator: variation in sentence length, stock phrases common in AI output, repeated sentence openers and lexical variety. Each flagged sentence shows its reasons. It is not proof: formulaic sections, edited text and non-native English writing can score high.</p>
+      <h3>3. Writing editor</h3>
+      <p>Tracked suggestions for wordiness, filler, plain words, repeated words, hedges, passive voice and long sentences. You accept or reject each one. Citations, numbers, quotes and references are never changed.</p>
+      <h3>What Paper will not do</h3>
+      <p>Paper does not paraphrase other people's text to lower a similarity score, and it is not designed or tuned to get around AI detectors. Fix suggestions are to quote and cite, cite, or rewrite in your own words and cite.</p>
+      <p class="fine">Version <span id="ver">1.0.0</span> · Open-source components: pdf.js (Apache-2.0), mammoth.js (BSD-2-Clause). Data: OpenAlex (CC0), Wikipedia (CC BY-SA).</p>
+    </div>
+  </section>
+</main>
+
+<div id="busy" class="busy hidden"><div class="spinner"></div><div id="busyText">Checking…</div></div>
+<div id="toast" class="toast hidden" role="status"></div>
+
+<dialog id="rewriteDlg">
+  <form method="dialog" class="dlg">
+    <h3>Rewrite in your own words</h3>
+    <p class="fine">Write the idea your own way, then keep the citation. Paper rechecks the passage as you type.</p>
+    <div class="dlg-src"><strong>Source text</strong><div id="rwSource"></div></div>
+    <textarea id="rwText" rows="6"></textarea>
+    <div class="dlg-row"><span id="rwOverlap" class="pill"></span><span id="rwCite" class="fine"></span></div>
+    <div class="dlg-row end">
+      <button value="cancel" class="btn ghost">Cancel</button>
+      <button value="ok" id="rwOk" class="btn primary">Replace passage</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="vendor/pdf.min.js"></script>
+<script src="vendor/mammoth.browser.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
