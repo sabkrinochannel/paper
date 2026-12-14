@@ -3,6 +3,7 @@ import { chromium } from '/opt/node-tools/node_modules/playwright/index.mjs';
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 import { SOURCE, PAPER } from './fixtures.mjs';
+import { readFileSync } from 'node:fs';
 
 const root = process.argv[2] || 'dist/web';
 const url = root.startsWith('http') ? root : pathToFileURL(root + '/index.html').href;
@@ -81,6 +82,71 @@ for (const vp of [{ name: 'desktop', width: 1400, height: 900 }, { name: 'phone'
   assert.ok(t5.includes('in order to'), 'undo works');
   await page.click('.tab[data-view=about]');
   if (vp.name === 'desktop') await shot(page, vp.name + '-7-about');
+  await page.close();
+}
+// Reference check, sources-checked list, live editing and DOCX/PDF export
+{
+  const page = await browser.newPage({ viewport: { width: 1400, height: 900 }, acceptDownloads: true });
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
+  const work = { id: 'https://openalex.org/W42', title: SOURCE.title, publication_year: 2021, doi: 'https://doi.org/' + SOURCE.doi, authorships: SOURCE.authors.split(', ').map((n) => ({ author: { display_name: n } })), abstract_inverted_index: { Antibiotic: [0], resistance: [1] }, ids: { pmcid: 'https://www.ncbi.nlm.nih.gov/pmc/articles/PMC4242' }, open_access: { is_oa: true } };
+  let asked = [];
+  await page.route('https://api.openalex.org/**', (r) => { asked.push(r.request().url()); r.fulfill({ status: 200, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify({ results: [work] }) }); });
+  await page.route('https://www.ebi.ac.uk/**', (r) => r.fulfill({ status: 200, contentType: 'application/xml', headers: { 'access-control-allow-origin': '*' }, body: `<article><body><sec><title>Background</title><p>${SOURCE.text}</p><p>${'Further discussion of hospital surveillance methods and results. '.repeat(30)}</p></sec></body></article>` }));
+  await page.goto(url);
+  await page.fill('#docTitle', 'Carbapenem resistance in ICU isolates');
+  await page.fill('#docText', PAPER);
+  await page.waitForFunction(() => /1 reference found/.test(document.querySelector('#refHint').textContent), null, { timeout: 3000 });
+  await page.check('#optRefs');
+  await page.click('#runBtn');
+  await page.waitForSelector('#view-report:not(.hidden)');
+  assert.ok(asked.some((u) => u.includes('search=Global%20burden')), 'looked up the cited title: ' + asked.join(' '));
+  const score = parseInt(await page.textContent('#simScore'));
+  console.log('cited-reference similarity', score);
+  assert.ok(score > 20, 'matches the cited work');
+  assert.match(await page.textContent('.src .k'), /Cited in your paper/);
+  assert.match(await page.textContent('#onlineStatus'), /1 reference found, 1 matched in OpenAlex, 1 with open full text/);
+  // sources checked list
+  await page.click('#checkedBox summary');
+  assert.equal(await page.textContent('#checkedCount'), '1');
+  assert.match(await page.textContent('#checkedList'), /Cited in your paper \(1\)[\s\S]*ref 1 · full text \(Europe PMC\)/);
+  await shot(page, 'desktop-8-sources-checked');
+  const [csv] = await Promise.all([page.waitForEvent('download'), page.click('#checkedExport')]);
+  const csvText = readFileSync(await csv.path(), 'utf8');
+  assert.ok(csvText.startsWith('"group","reference_no","title"') && csvText.includes('"Cited in your paper","1","Global burden'), 'csv');
+  await page.uncheck('#checkedList input[type=checkbox]');
+  assert.equal(await page.textContent('#simScore'), '0%', 'unticked source leaves the score');
+  await page.check('#checkedList input[type=checkbox]');
+  assert.equal(parseInt(await page.textContent('#simScore')), score, 'ticked again');
+  // live editing
+  await page.click('.layer-switch button[data-layer=write]');
+  assert.ok(await page.isVisible('#docEdit') && !(await page.isVisible('#docView')));
+  const ed = page.locator('#docEdit');
+  const orig = await ed.inputValue();
+  const cut = orig.replace(/Bacteria evolve mechanisms[^.]*considerably\. /, 'We wrote this opening sentence ourselves. ');
+  await ed.fill(cut);
+  await page.waitForFunction((s) => parseInt(document.querySelector('#simScore').textContent) < s, score, { timeout: 3000 });
+  const live = await page.textContent('#liveScore');
+  console.log('live badge:', live);
+  assert.match(live, /▼ \d+ points? since the check/);
+  await shot(page, 'desktop-9-edit-live');
+  // undo returns to the checked text
+  await page.click('.side-tabs button[data-panel=edits]');
+  await page.click('#undoBtn');
+  assert.equal(await ed.inputValue(), orig, 'undo restores the text in the editor');
+  assert.match(await page.textContent('#liveScore'), /no change since the check/);
+  await ed.fill(cut);
+  await page.waitForTimeout(500);
+  // exports
+  for (const kind of ['docx', 'pdf']) {
+    await page.click('#paperMenuBtn');
+    const [dl] = await Promise.all([page.waitForEvent('download'), page.click(`#paperMenu [data-export=${kind}]`)]);
+    const buf = readFileSync(await dl.path());
+    console.log(kind, dl.suggestedFilename(), buf.length, 'bytes');
+    assert.equal(dl.suggestedFilename(), `Carbapenem resistance in ICU isolates (edited).${kind}`);
+    assert.ok(kind === 'docx' ? buf[0] === 0x50 && buf[1] === 0x4b : buf.slice(0, 5).toString() === '%PDF-');
+    await dl.saveAs(`test/shots/e2e-export.${kind}`);
+  }
   await page.close();
 }
 // PDF and DOCX import

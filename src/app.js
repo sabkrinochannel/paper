@@ -4,6 +4,8 @@ import { analyzeAISignal } from './engine/aisignal.js';
 import { suggestEdits, CATEGORIES } from './engine/editor.js';
 import { tokenize, readability, sentences } from './engine/text.js';
 import { onlineCandidates, fileToText } from './engine/sources.js';
+import { parseReferences, fetchReferences } from './engine/references.js';
+import { makeDocx, makePdf, pdfSafe, toBlocks } from './export.js';
 import * as store from './store.js';
 
 const $ = (s) => document.querySelector(s);
@@ -11,7 +13,7 @@ const $$ = (s) => [...document.querySelectorAll(s)];
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const COLORS = Array.from({ length: 10 }, (_, i) => `var(--s${i + 1})`);
 const colorOf = (rank) => COLORS[(rank - 1) % COLORS.length];
-const KIND_LABEL = { library: 'My library', publication: 'Publication (OpenAlex)', internet: 'Internet', submission: 'Earlier submission' };
+const KIND_LABEL = { library: 'My library', publication: 'Publication (OpenAlex)', internet: 'Internet', submission: 'Earlier submission', cited: 'Cited in your paper' };
 
 const state = {
   docId: null,
@@ -30,6 +32,10 @@ const state = {
   layer: 'similarity',
   activeSource: null,
   focusMatch: null,
+  cited: [], // works from the paper's own reference list (session only)
+  refInfo: null,
+  baseScore: null, // similarity index at the time of the check, for the live delta
+  editSnapshot: false,
 };
 
 // ---------------------------------------------------------------- platform bridges
@@ -42,6 +48,23 @@ function saveTextFile(name, text) {
   document.body.append(a);
   a.click();
   setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+const MIME = { docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', pdf: 'application/pdf', txt: 'text/plain', csv: 'text/csv' };
+function toBase64(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+/** Save binary output (Uint8Array) on every platform. */
+function saveBytes(name, bytes) {
+  const ext = name.split('.').pop();
+  if (android?.saveBase64) return android.saveBase64(name, MIME[ext] || 'application/octet-stream', toBase64(bytes));
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([bytes], { type: MIME[ext] || 'application/octet-stream' }));
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
 }
 function printReport() {
   if (android?.print) return android.print(state.title || 'Paper report');
@@ -74,6 +97,8 @@ function show(view) {
   const tab = view === 'report' || view === 'submit' ? 'check' : view;
   $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.view === tab));
   $('#exportBtn').disabled = view !== 'report';
+  $('#paperMenu').classList.toggle('disabled', !state.sim);
+  if (!state.sim) $('#paperMenu').open = false;
 }
 
 // ---------------------------------------------------------------- library
@@ -111,10 +136,24 @@ async function addLibraryFiles(files) {
 }
 
 // ---------------------------------------------------------------- analysis
+/** Every document this check compares against, whether or not it is currently excluded. */
+function candidateDocs() {
+  const out = [];
+  const seen = new Set();
+  const take = (d) => { if (!seen.has(d.id)) { seen.add(d.id); out.push(d); } };
+  state.cited.forEach(take);
+  if ($('#optLibrary').checked) state.library.forEach((d) => d.id !== state.docId && take(d));
+  state.online.forEach(take);
+  return out;
+}
+let idxCache = { key: '', idx: null };
 function buildIndex() {
+  const docs = candidateDocs().filter((d) => !state.excludedSources.has(d.id));
+  const key = docs.map((d) => `${d.id}:${d.text.length}`).join('|');
+  if (idxCache.key === key && idxCache.idx) return idxCache.idx;
   const idx = new SimilarityIndex();
-  if ($('#optLibrary').checked) for (const d of state.library) if (d.id !== state.docId && !state.excludedSources.has(d.id)) idx.add(d);
-  for (const d of state.online) if (!state.excludedSources.has(d.id)) idx.add(d);
+  for (const d of docs) idx.add(d);
+  idxCache = { key, idx };
   return idx;
 }
 function filterSettings() {
@@ -126,6 +165,7 @@ function analyze() {
   state.sim.librarySize = idx.size;
   state.ai = analyzeAISignal(state.text);
   state.sugs = suggestEdits(state.text).filter((s) => !state.rejected.has(sugKey(s)));
+  if (state.baseScore === null) state.baseScore = state.sim.index;
   renderReport();
 }
 function sugKey(s) { return `${s.reason}|${s.original}|${state.text.slice(Math.max(0, s.start - 15), s.start)}`; }
@@ -141,9 +181,25 @@ async function runCheck() {
   state.online = [];
   state.onlineInfo = null;
   state.activeSource = null;
+  state.cited = [];
+  state.refInfo = null;
+  state.baseScore = null;
+  state.editSnapshot = false;
+  if (state.layer === 'write') { clearTimeout(editTimer); editTimer = null; }
+  state.layer = 'similarity';
   state.docId = newId();
   busy(true);
   try {
+    if ($('#optRefs').checked) {
+      const refs = parseReferences(text);
+      if (!refs.length) state.refInfo = { error: 'No reference list was found. Paper looks for a heading such as "References" or "Bibliography" in the second half of the paper.' };
+      else if (!navigator.onLine) state.refInfo = { error: 'You are offline, so the cited works could not be fetched.', refs };
+      else {
+        const res = await fetchReferences(refs, { onProgress: (d, t) => busy(true, `Fetching cited works… ${d}/${t}`) });
+        state.cited = res.docs;
+        state.refInfo = { refs, ...res };
+      }
+    }
     if ($('#optOnline').checked) {
       if (!navigator.onLine) state.onlineInfo = { error: 'You are offline, so online sources were skipped.' };
       else {
@@ -155,6 +211,7 @@ async function runCheck() {
     busy(true, 'Comparing…');
     await new Promise((r) => setTimeout(r, 20));
     analyze();
+    setPanel('similarity');
     if ($('#optSaveToLib').checked) {
       state.library.push({ id: state.docId, title: state.title, text, meta: {}, kind: 'submission', added: Date.now() });
       await saveLibrary();
@@ -168,8 +225,11 @@ async function runCheck() {
 function firstLine(t) { return (t.trim().split('\n')[0] || 'Untitled').slice(0, 80); }
 
 function setText(newText, note) {
+  if (editTimer) { flushEdit(); return toast('Your typing was saved first. Please choose the change again.'); }
+  state.editSnapshot = false;
   state.history.push(state.text);
   state.text = newText;
+  if (state.layer === 'write') $('#docEdit').value = newText;
   $('#undoBtn').disabled = false;
   analyze();
   if (note) toast(note);
@@ -188,15 +248,16 @@ function renderReport() {
   $('#simRing').style.setProperty('--p', Math.min(100, pct));
   $('#simRing').style.setProperty('--rc', pct >= 25 ? 'var(--s1)' : pct >= 10 ? 'var(--s5)' : 'var(--s3)');
   $('#simSub').innerHTML = `${sim.countableWords.toLocaleString()} words counted, ${sim.matches.reduce((a, m) => a + m.words, 0).toLocaleString()} matched in ${sim.matches.length} passage${sim.matches.length === 1 ? '' : 's'}.<br>${sim.excludedZones.length ? `${sim.excludedZones.length} quote/reference region${sim.excludedZones.length === 1 ? '' : 's'} excluded.` : ''}`;
-  const info = state.onlineInfo;
+  const info = state.onlineInfo, ri = state.refInfo;
+  const notes = [];
+  if (ri) notes.push(ri.error ? ri.error : `Cited works: ${ri.refs.length} reference${ri.refs.length === 1 ? '' : 's'} found, ${ri.docs.length} matched in OpenAlex, ${ri.docs.filter((d) => d.access.startsWith('full text')).length} with open full text.${ri.skipped ? ` The first ${ri.refs.length - ri.skipped} were checked.` : ''}${ri.errors.length ? ` Some lookups failed (${ri.errors[0]}).` : ''}`);
+  if (info) notes.push(info.error ? info.error : `Online: ${info.queries} phrases searched in OpenAlex and Wikipedia, ${info.docs.length} candidate sources compared.${info.errors.length ? ` Some lookups failed (${info.errors[0]}).` : ''}`);
+  if (!sim.librarySize && !notes.length) notes.push('No sources were compared. Add documents to your library, or turn on online search or the reference check, then run the check again.');
   const os = $('#onlineStatus');
-  if (info) {
-    os.classList.remove('hidden');
-    os.textContent = info.error ? info.error : `Online: ${info.queries} phrases searched in OpenAlex and Wikipedia, ${info.docs.length} candidate sources compared.${info.errors.length ? ` Some lookups failed (${info.errors[0]}).` : ''}`;
-  } else if (!sim.librarySize) {
-    os.classList.remove('hidden');
-    os.textContent = 'No sources were compared. Add documents to your library or turn on online search, then run the check again.';
-  } else os.classList.add('hidden');
+  os.classList.toggle('hidden', !notes.length);
+  os.innerHTML = notes.map((n) => `<div>${esc(n)}</div>`).join('');
+  renderLiveScore();
+  renderChecked();
 
   const list = $('#sourceList');
   list.innerHTML = sim.sources.length
@@ -253,6 +314,7 @@ function renderMatchDetail() {
   const ms = state.sim.matches.filter((m) => m.sourceId === id);
   const cite = inTextCitation(s.meta, s.title);
   box.innerHTML = `<h3>Source ${s.rank}: ${ms.length} match${ms.length === 1 ? '' : 'es'}</h3>
+    ${s.kind === 'cited' ? `<p class="note">This is reference ${esc(s.meta?.refNo ?? '')} in your own list. Matching words still need quotation marks, or your own wording, even when the source is cited.</p>` : ''}
     <div class="ref">${esc(referenceEntry(s.meta, s.title))} <button class="btn tiny ghost" data-copyref="${esc(id)}">Copy reference</button> <button class="btn tiny ghost" data-exclude="${esc(id)}">Exclude source</button></div>
     ${ms.map((m, i) => {
       const mine = state.text.slice(m.start, m.end);
@@ -270,6 +332,7 @@ function renderMatchDetail() {
 }
 
 function renderDoc() {
+  if (state.layer === 'write') return;
   const text = state.text;
   const spans = [];
   if (state.layer === 'similarity') {
@@ -306,14 +369,108 @@ function renderDoc() {
 }
 
 function setLayer(layer) {
+  const wasWrite = state.layer === 'write';
+  if (wasWrite && layer !== 'write') { flushEdit(); state.editSnapshot = false; }
   state.layer = layer;
   $$('.layer-switch button').forEach((b) => b.classList.toggle('active', b.dataset.layer === layer));
+  const writing = layer === 'write';
+  $('#docView').classList.toggle('hidden', writing);
+  $('#docEdit').classList.toggle('hidden', !writing);
+  if (writing && !wasWrite) {
+    const ed = $('#docEdit');
+    ed.value = state.text;
+    ed.focus();
+  }
   renderDoc();
 }
 function setPanel(panel) {
   $$('.side-tabs button').forEach((b) => b.classList.toggle('active', b.dataset.panel === panel));
   for (const p of ['similarity', 'ai', 'edits']) $(`#panel-${p}`).classList.toggle('hidden', p !== panel);
-  setLayer(panel);
+  if (state.layer !== 'write') setLayer(panel);
+}
+
+// ---------------------------------------------------------------- edit mode (live re-check)
+let editTimer = null;
+function onEditInput() {
+  $('#liveScore').querySelector('.pending')?.classList.remove('hidden');
+  clearTimeout(editTimer);
+  editTimer = setTimeout(flushEdit, 350);
+}
+function flushEdit() {
+  clearTimeout(editTimer);
+  editTimer = null;
+  const v = $('#docEdit').value.replace(/\r\n/g, '\n');
+  if (v === state.text) { renderLiveScore(); return; }
+  if (!state.editSnapshot) { state.history.push(state.text); state.editSnapshot = true; $('#undoBtn').disabled = false; }
+  state.text = v;
+  analyze();
+}
+function renderLiveScore() {
+  const el = $('#liveScore');
+  if (!state.sim) return el.classList.add('hidden');
+  const now = state.sim.index, base = state.baseScore ?? now;
+  const d = Math.round(now) - Math.round(base);
+  const delta = d === 0 ? '<span>no change since the check</span>' : `<span class="${d < 0 ? 'down' : 'up'}">${d < 0 ? '▼' : '▲'} ${Math.abs(d)} point${Math.abs(d) === 1 ? '' : 's'} since the check</span>`;
+  el.innerHTML = `<span>Similarity <b>${Math.round(now)}%</b></span>${delta}<span>AI-style signal <b>${state.ai.score ?? '–'}</b></span><span>${state.sugs.length} suggestion${state.sugs.length === 1 ? '' : 's'}</span><span class="pending hidden">updating…</span>`;
+  el.classList.remove('hidden');
+}
+
+// ---------------------------------------------------------------- sources checked
+function renderChecked() {
+  const docs = candidateDocs();
+  const pctOf = new Map(state.sim.sources.map((s) => [s.id, s]));
+  const row = (d) => {
+    const s = pctOf.get(d.id);
+    const off = state.excludedSources.has(d.id);
+    const by = [(d.meta?.authors || []).slice(0, 2).join(', ') + ((d.meta?.authors || []).length > 2 ? ' et al.' : ''), d.meta?.year].filter(Boolean).join(', ');
+    const extra = d.kind === 'cited' ? ` · ref ${esc(d.meta?.refNo ?? '')} · ${esc(d.access)}` : d.kind === 'library' || d.kind === 'submission' ? ` · ${tokenize(d.text).length.toLocaleString()} words` : '';
+    const link = d.meta?.url ? ` · <a href="${esc(d.meta.url)}" target="_blank" rel="noopener">open</a>` : '';
+    return `<li><input type="checkbox" data-include="${esc(d.id)}" ${off ? '' : 'checked'} aria-label="Include ${esc(d.title)}"><div><div class="t">${esc(d.title)}</div><div class="k">${esc(by || KIND_LABEL[d.kind] || '')}${extra}${link}</div></div><span class="pct">${off ? 'off' : s ? `${s.percent < 1 ? '<1' : Math.round(s.percent)}%` : '0%'}</span></li>`;
+  };
+  const groups = [
+    ['Cited in your paper', docs.filter((d) => d.kind === 'cited')],
+    ['My library', docs.filter((d) => d.kind === 'library' || d.kind === 'submission')],
+    ['Online search', docs.filter((d) => d.kind === 'publication' || d.kind === 'internet')],
+  ];
+  const missing = (state.refInfo?.results || []).filter((r) => r.notFound);
+  let html = groups.filter(([, ds]) => ds.length).map(([h, ds]) => `<h4>${h} (${ds.length})</h4><ul>${ds.map(row).join('')}</ul>`).join('');
+  if (missing.length) html += `<h4>References not found (${missing.length})</h4><ul>${missing.map((r) => `<li class="missing"><span></span><div><div class="t">${esc(r.ref.raw.slice(0, 200))}</div><div class="k">ref ${esc(r.ref.n)} · ${r.error ? `lookup failed: ${esc(r.error)}` : 'no open record matched; add the PDF to your library to include it'}</div></div><span></span></li>`).join('')}</ul>`;
+  $('#checkedList').innerHTML = html || '<p class="fine">No sources yet.</p>';
+  $('#checkedCount').textContent = docs.length;
+}
+function checkedCsv() {
+  const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const pct = new Map(state.sim.sources.map((s) => [s.id, s.percent]));
+  const rows = [['group', 'reference_no', 'title', 'authors', 'year', 'doi_or_url', 'text_compared', 'included', 'similarity_percent']];
+  for (const d of candidateDocs()) rows.push([KIND_LABEL[d.kind] || d.kind, d.meta?.refNo ?? '', d.title, (d.meta?.authors || []).join('; '), d.meta?.year ?? '', d.meta?.doi || d.meta?.url || '', d.access || 'full text', state.excludedSources.has(d.id) ? 'no' : 'yes', (pct.get(d.id) ?? 0).toFixed(1)]);
+  for (const r of (state.refInfo?.results || []).filter((x) => x.notFound)) rows.push(['Reference not found', r.ref.n, r.ref.title, '', r.ref.year ?? '', r.ref.doi || r.ref.url || '', 'none', 'no', '']);
+  return rows.map((r) => r.map(q).join(',')).join('\r\n');
+}
+
+// ---------------------------------------------------------------- export the paper
+function fileBase() { return (state.title || 'paper').replace(/[^\w\- ]+/g, '').trim().slice(0, 60) || 'paper'; }
+function exportPaper(kind) {
+  if (state.layer === 'write') flushEdit();
+  const name = `${fileBase()} (edited).${kind}`;
+  try {
+    if (kind === 'txt') return saveTextFile(name, state.text);
+    if (kind === 'docx') { saveBytes(name, makeDocx(state.title, state.text)); return toast('Word document ready'); }
+    if (kind === 'pdf') {
+      if (pdfSafe(state.title + state.text) && globalThis.jspdf) { saveBytes(name, makePdf(state.title, state.text)); return toast('PDF ready'); }
+      return printPaper();
+    }
+  } catch (e) { console.error(e); toast(`Export failed: ${e.message}`); }
+}
+/** Fallback for scripts the built-in PDF fonts cannot draw: the system print dialog's "Save as PDF". */
+function printPaper() {
+  const tag = { title: 'h1', heading: 'h2', para: 'p' };
+  $('#printPaper').innerHTML = toBlocks(state.text, state.title).map((b) => `<${tag[b.type]}>${esc(b.text)}</${tag[b.type]}>`).join('');
+  document.body.classList.add('printing-paper');
+  const done = () => { document.body.classList.remove('printing-paper'); window.removeEventListener('afterprint', done); };
+  window.addEventListener('afterprint', done);
+  toast('Choose "Save as PDF" in the print dialog.');
+  if (android?.print) { android.print(state.title || 'Paper'); setTimeout(done, 4000); }
+  else { window.print(); setTimeout(done, 1000); }
 }
 
 // ---------------------------------------------------------------- fixes
@@ -403,7 +560,7 @@ function wire() {
   ta.addEventListener('input', wc);
   $('#runBtn').addEventListener('click', runCheck);
   $('#homeLink').addEventListener('click', (e) => { e.preventDefault(); show(state.sim ? 'report' : 'submit'); });
-  $('#newBtn').addEventListener('click', () => { $('#docText').value = ''; $('#docTitle').value = ''; wc(); state.sim = null; show('submit'); });
+  $('#newBtn').addEventListener('click', () => { if (state.layer === 'write') setLayer('similarity'); $('#docText').value = ''; $('#docTitle').value = ''; wc(); state.sim = null; show('submit'); });
   $('#exportBtn').addEventListener('click', printReport);
   $$('.tab').forEach((b) => b.addEventListener('click', () => {
     const v = b.dataset.view;
@@ -489,11 +646,34 @@ function wire() {
   $('#acceptSafe').addEventListener('click', acceptSafe);
   $('#undoBtn').addEventListener('click', () => {
     if (!state.history.length) return;
+    clearTimeout(editTimer); editTimer = null;
     state.text = state.history.pop();
+    state.editSnapshot = false;
+    if (state.layer === 'write') $('#docEdit').value = state.text;
     $('#undoBtn').disabled = !state.history.length;
     analyze();
   });
-  $('#downloadText').addEventListener('click', () => saveTextFile(`${(state.title || 'paper').replace(/[^\w\- ]+/g, '').slice(0, 60) || 'paper'} (revised).txt`, state.text));
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-export]');
+    if (b) { $('#paperMenu').open = false; if (state.sim) exportPaper(b.dataset.export); return; }
+    if (!e.target.closest('#paperMenu')) $('#paperMenu').open = false;
+  });
+  $('#docEdit').addEventListener('input', onEditInput);
+  $('#docEdit').addEventListener('blur', () => editTimer && flushEdit());
+  $('#checkedList').addEventListener('change', (e) => {
+    const id = e.target.dataset?.include;
+    if (!id) return;
+    if (e.target.checked) state.excludedSources.delete(id); else state.excludedSources.add(id);
+    if (state.activeSource === id) state.activeSource = null;
+    analyze();
+  });
+  $('#checkedExport').addEventListener('click', () => saveTextFile(`${fileBase()} sources checked.csv`, checkedCsv()));
+  let refTimer;
+  const refHint = () => { clearTimeout(refTimer); refTimer = setTimeout(() => {
+    const n = parseReferences(ta.value).length;
+    $('#refHint').textContent = n ? `${n} reference${n === 1 ? '' : 's'} found in your text. Paper looks each one up in OpenAlex and fetches its abstract, or its full text when it is open access. Only the reference details are sent.` : 'Paper reads your reference list, finds each cited work in OpenAlex and fetches its abstract, or its full text when it is open access (Europe PMC, open-access PDFs).';
+  }, 400); };
+  ta.addEventListener('input', refHint);
 
   $('#rwText').addEventListener('input', updateRewriteOverlap);
   $('#rewriteDlg').addEventListener('close', () => { if ($('#rewriteDlg').returnValue === 'ok') applyRewrite(); rwMatch = null; });

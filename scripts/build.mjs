@@ -10,6 +10,7 @@ cpSync('web', out, { recursive: true });
 cpSync('node_modules/pdfjs-dist/build/pdf.min.js', `${out}/vendor/pdf.min.js`);
 cpSync('node_modules/pdfjs-dist/build/pdf.worker.min.js', `${out}/vendor/pdf.worker.min.js`);
 cpSync('node_modules/mammoth/mammoth.browser.min.js', `${out}/vendor/mammoth.browser.min.js`);
+cpSync('node_modules/jspdf/dist/jspdf.umd.min.js', `${out}/vendor/jspdf.umd.min.js`);
 await build({ entryPoints: ['src/app.js'], bundle: true, format: 'iife', target: ['chrome100', 'safari15'], outfile: `${out}/app.js`, minify: true, sourcemap: false, legalComments: 'none', define: { __VERSION__: JSON.stringify(pkg.version) } });
 
 // Hosted web build registers the service worker; packaged shells don't need it.

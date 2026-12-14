@@ -8,6 +8,7 @@ import android.content.res.AssetManager;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
+import android.util.Base64;
 import android.print.PrintAttributes;
 import android.print.PrintManager;
 import android.view.Window;
@@ -42,7 +43,7 @@ public class MainActivity extends Activity {
 
     WebView web;
     ValueCallback<Uri[]> fileCallback;
-    String pendingSaveText;
+    byte[] pendingSaveBytes;
     String pendingShared;
     String pendingSharedTitle = "";
     boolean pageReady;
@@ -127,13 +128,13 @@ public class MainActivity extends Activity {
             return;
         }
         if (req == REQ_SAVE) {
-            String text = pendingSaveText;
-            pendingSaveText = null;
-            if (result != RESULT_OK || data == null || data.getData() == null || text == null) return;
+            byte[] bytes = pendingSaveBytes;
+            pendingSaveBytes = null;
+            if (result != RESULT_OK || data == null || data.getData() == null || bytes == null) return;
             OutputStream os = null;
             try {
                 os = getContentResolver().openOutputStream(data.getData());
-                os.write(text.getBytes("UTF-8"));
+                os.write(bytes);
                 toast("Saved");
             } catch (IOException e) {
                 toast("Could not save the file");
@@ -151,14 +152,28 @@ public class MainActivity extends Activity {
     class Bridge {
         @JavascriptInterface
         public void saveText(final String name, final String text) {
+            byte[] b;
+            try { b = text.getBytes("UTF-8"); } catch (IOException e) { return; }
+            save(name, name.endsWith(".json") ? "application/json" : "text/plain", b);
+        }
+
+        /** Binary files (DOCX, PDF) arrive base64-encoded from the web core. */
+        @JavascriptInterface
+        public void saveBase64(final String name, final String mime, final String b64) {
+            byte[] b;
+            try { b = Base64.decode(b64, Base64.DEFAULT); } catch (IllegalArgumentException e) { toast("Could not prepare the file"); return; }
+            save(name, mime == null || mime.isEmpty() ? "application/octet-stream" : mime, b);
+        }
+
+        void save(final String name, final String mime, final byte[] bytes) {
             runOnUiThread(new Runnable() { public void run() {
-                pendingSaveText = text;
+                pendingSaveBytes = bytes;
                 Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
                 i.addCategory(Intent.CATEGORY_OPENABLE);
-                i.setType(name.endsWith(".json") ? "application/json" : "text/plain");
+                i.setType(mime);
                 i.putExtra(Intent.EXTRA_TITLE, name);
                 try { startActivityForResult(i, REQ_SAVE); }
-                catch (ActivityNotFoundException e) { pendingSaveText = null; toast("No app can save files on this device"); }
+                catch (ActivityNotFoundException e) { pendingSaveBytes = null; toast("No app can save files on this device"); }
             }});
         }
 

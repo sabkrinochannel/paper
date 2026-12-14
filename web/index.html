@@ -22,7 +22,15 @@
   </nav>
   <div class="actions">
     <button class="btn ghost" id="newBtn" title="Start a new check">New</button>
-    <button class="btn ghost" id="exportBtn" title="Print or save the report as PDF" disabled>Export report</button>
+    <details class="menu" id="paperMenu">
+      <summary class="btn ghost" id="paperMenuBtn" title="Download the edited paper">Download paper</summary>
+      <div class="menu-list">
+        <button data-export="docx">Word document (.docx)</button>
+        <button data-export="pdf">PDF (.pdf)</button>
+        <button data-export="txt">Plain text (.txt)</button>
+      </div>
+    </details>
+    <button class="btn ghost" id="exportBtn" title="Print or save the similarity report as PDF" disabled>Export report</button>
   </div>
 </header>
 
@@ -40,6 +48,7 @@
       <div class="options">
         <label class="check"><input type="checkbox" id="optLibrary" checked> Compare with my library <small id="libHint"></small></label>
         <label class="check"><input type="checkbox" id="optOnline"> Search online (OpenAlex scholarly index + Wikipedia) <small>Sends about 8 short phrases, never the full text.</small></label>
+        <label class="check"><input type="checkbox" id="optRefs"> Check against the references cited in this paper <small id="refHint">Paper reads your reference list, finds each cited work in OpenAlex and fetches its abstract, or its full text when it is open access (Europe PMC, open-access PDFs).</small></label>
         <label class="check"><input type="checkbox" id="optSaveToLib"> Add this paper to my library after the check <small>Lets future checks catch self-plagiarism and duplicates.</small></label>
       </div>
       <div class="submit-row">
@@ -58,14 +67,17 @@
           <div>
             <h2 id="reportTitle">Untitled</h2>
             <div class="meta" id="reportMeta"></div>
+            <div class="live hidden" id="liveScore" aria-live="polite"></div>
           </div>
           <div class="layer-switch" role="radiogroup" aria-label="Highlight layer">
             <button data-layer="similarity" class="active">Similarity</button>
             <button data-layer="ai">AI signal</button>
             <button data-layer="edits">Edits</button>
+            <button data-layer="write" title="Edit the text yourself; scores update as you type">Edit text</button>
           </div>
         </div>
         <article id="docView" class="doc" tabindex="0"></article>
+        <textarea id="docEdit" class="doc doc-edit hidden" spellcheck="true" aria-label="Edit your paper"></textarea>
       </div>
 
       <aside class="side">
@@ -90,6 +102,12 @@
             <label class="field inline"><span>Exclude matches under</span><input type="number" id="fMin" min="3" max="50" value="8"> words</label>
           </details>
           <div id="onlineStatus" class="note hidden"></div>
+          <details class="checked" id="checkedBox">
+            <summary>Sources checked <span class="count" id="checkedCount">0</span></summary>
+            <p class="fine">Every document this report compared your paper with. Untick one to leave it out of the score.</p>
+            <div id="checkedList"></div>
+            <button class="btn tiny ghost" id="checkedExport">Download list (.csv)</button>
+          </details>
           <h3>Match overview</h3>
           <ol class="sources" id="sourceList"></ol>
           <div id="matchDetail"></div>
@@ -115,7 +133,8 @@
           <div class="chips" id="editFilters"></div>
           <div class="edit-actions">
             <button class="btn small" id="acceptSafe">Accept all word fixes</button>
-            <button class="btn small ghost" id="downloadText">Download revised text</button>
+            <button class="btn small ghost" data-export="docx">Download .docx</button>
+            <button class="btn small ghost" data-export="pdf">Download .pdf</button>
             <button class="btn small ghost" id="undoBtn" disabled>Undo</button>
           </div>
           <p class="fine">Suggestions never change citations, numbers, quotes or the reference list. Flag-only items need your own rewrite.</p>
@@ -159,18 +178,21 @@
       <p>Paper checks research writing in three ways.</p>
       <h3>1. Similarity report</h3>
       <p>Your text is split into overlapping 5-word fingerprints and compared with every source (MOSS-style winnowing). Matching runs are extended word by word, tolerating up to two changed words. Each matched word counts once, for the best source. The similarity index is matched words divided by counted words. Quotes, the reference list and matches under the minimum length can be excluded.</p>
-      <p>Sources: your private library, and, if you turn it on, OpenAlex (titles and abstracts of over 250 million scholarly works) and Wikipedia. Paper does not hold a private archive of other people's submissions, and full-text publisher content is not searched.</p>
+      <p>Sources: your private library; the works cited in your own reference list, if you turn that on; and, if you turn it on, OpenAlex (titles and abstracts of over 250 million scholarly works) and Wikipedia. Paper does not hold a private archive of other people's submissions, and full-text publisher content is not searched.</p>
       <h3>2. AI-style signal</h3>
       <p>A transparent stylometric indicator: variation in sentence length, stock phrases common in AI output, repeated sentence openers and lexical variety. Each flagged sentence shows its reasons. It is not proof: formulaic sections, edited text and non-native English writing can score high.</p>
       <h3>3. Writing editor</h3>
       <p>Tracked suggestions for wordiness, filler, plain words, repeated words, hedges, passive voice and long sentences. You accept or reject each one. Citations, numbers, quotes and references are never changed.</p>
+      <h3>4. Editing and export</h3>
+      <p>Choose Edit text in a report to change the paper directly. The similarity index, AI-style signal and suggestions update as you type, and the badge shows the change since the check. Download the final paper as a Word document, a PDF or plain text.</p>
       <h3>What Paper will not do</h3>
       <p>Paper does not paraphrase other people's text to lower a similarity score, and it is not designed or tuned to get around AI detectors. Fix suggestions are to quote and cite, cite, or rewrite in your own words and cite.</p>
-      <p class="fine">Version <span id="ver">1.0.0</span> · Open-source components: pdf.js (Apache-2.0), mammoth.js (BSD-2-Clause). Data: OpenAlex (CC0), Wikipedia (CC BY-SA).</p>
+      <p class="fine">Version <span id="ver">1.1.0</span> · Open-source components: pdf.js (Apache-2.0), mammoth.js (BSD-2-Clause), jsPDF (MIT). Data: OpenAlex (CC0), Wikipedia (CC BY-SA), Europe PMC open-access subset.</p>
     </div>
   </section>
 </main>
 
+<article id="printPaper" class="print-paper" aria-hidden="true"></article>
 <div id="busy" class="busy hidden"><div class="spinner"></div><div id="busyText">Checking…</div></div>
 <div id="toast" class="toast hidden" role="status"></div>
 
@@ -190,6 +212,7 @@
 
 <script src="vendor/pdf.min.js"></script>
 <script src="vendor/mammoth.browser.min.js"></script>
+<script src="vendor/jspdf.umd.min.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
